@@ -23,7 +23,7 @@
  *  - Sensor:  SCD41                  https://www.laskakit.cz/laskakit-scd41-senzor-co2--teploty-a-vlhkosti-vzduchu/
  *  - Sensor:  DS18B20                https://www.laskakit.cz/dallas-ds18b20-orig--digitalni-vodotesne-cidlo-teploty-1m/  Tested
  *  - Sensor:  SHT4x+BMP280           https://www.laskakit.cz/laskakit-outdoor-meteo-thp-senzor-sht40-bmp280
- *  - Battery LiPol 603048 900mAh     https://www.laskakit.cz/ehao-lipol-baterie-603048-900mah-3-7v/
+ *  - Battery LiPol 801454 580mAh
  * 
  * Changes in libraries:
  * 1. Logo in wm_strings_en.h: 
@@ -34,7 +34,22 @@
  * Written by laskakit.cz (2025)
  * 
  * Changelog:
- *    v2.3 - 
+ *    v3.1 -
+ *        * Board selected by build flag (-DMeteoMini_V3 / -DMeteoMini_V4),
+ *        * Fixed deep sleep time overflow (64-bit math), sleep time limited to 1-200 min,
+ *        * Wi-Fi: with saved credentials the config portal is not opened on failed
+ *          connection (20 s timeout), the station goes to sleep instead,
+ *        * On-demand portal (IO5) now saves TMEP settings (parameters registered first),
+ *        * Sensor error / invalid data -> deep sleep instead of endless restart/portal loop,
+ *          quick retries counted in RTC memory; config portal only after power-on reset,
+ *        * Pressure validity range 600-1100 hPa (absolute pressure at altitude),
+ *        * SCD41: wait for data ready (min. 5 s), no posting of zeros on read error,
+ *        * DS18B20.begin() added, minor cleanups,
+ *        * Firmware version sent as string ("3.1" instead of "3.00").
+ *    v3.0 -
+ *        * Support for Meteo Mini v4.x (PWR_PIN IO4, on-demand config button IO5),
+ *        * Battery percentage sensors, deep sleep when sensor values are invalid.
+ *    v2.3 -
  *        * Added sleep reason, 
  *        * Added message with version
  *    v2.2 - Added restart reason
@@ -56,18 +71,27 @@
 #include <math.h>                         // pro isfinite()
 
 /////////////////////////////////
-// Uncomment for correct board
+// Board selection: set by build flag in platformio.ini (-DMeteoMini_V3 / -DMeteoMini_V4),
+// otherwise uncomment the correct board here.
 /////////////////////////////////
 
-//#define MeteoMini_V3                      // Tested on LaskaKit Meteo mini V3.2, V3.5
-#define MeteoMini_V4                  // Tested on LaskaKit Meteo mini V4.0   
+#if !defined(MeteoMini_V3) && !defined(MeteoMini_V4)
+  //#define MeteoMini_V3                  // Tested on LaskaKit Meteo mini V3.2, V3.5
+  #define MeteoMini_V4                    // Tested on LaskaKit Meteo mini V4.0
+#endif
 
 
-#define version               3.0           // Firmware version
-#define configPortalTimeout   180           // Config portal timeout in seconds
+#define FW_VERSION            "3.1"        // Firmware version
+#define CONFIG_PORTAL_TIMEOUT 300           // Config portal timeout in seconds
+#define WIFI_CONNECT_TIMEOUT  20            // Wi-Fi connect timeout with saved credentials in seconds
+#define SLEEP_TIME_MIN        1             // Minimal sleep time in minutes
+#define SLEEP_TIME_MAX        200           // Maximal sleep time in minutes
+#define SLEEP_TIME_DEFAULT    15            // Default sleep time in minutes
+#define SENSOR_RETRY_COUNT    3             // Number of quick retries after sensor error
+#define SENSOR_RETRY_SLEEP    1             // Sleep time before quick retry in minutes
 
 #define ADC_PIN             0             // ADC pin on LaskaKit Meteo mini
-#define deviderRatio        1.7693877551  // Voltage devider ratio on ADC pin 1M + 1.3MOhm
+#define dividerRatio        1.7693877551  // Voltage divider ratio on ADC pin 1M + 1.3MOhm
 #define SDA                 19            // I2C SDA pin on LaskaKit Meteo mini
 #define SCL                 18            // I2C SCL pin on LaskaKit Meteo mini
 #define ONE_WIRE_BUS        10            // DS18B20 pin on LaskaKit Meteo mini
@@ -100,6 +124,10 @@ uint16_t  co2;
 float     bat_voltage;
 int       rssi;
 int EEPROMaddress = 0;
+bool      configSaved = false;            // set in save config callback
+
+// Počítadlo chyb čidla, přežije deep sleep | Sensor error counter, survives deep sleep
+RTC_DATA_ATTR uint8_t sensorErrorCount = 0;
 
 // Setup a oneWire instance to communicate with any OneWire devices
 OneWire oneWire(ONE_WIRE_BUS);
@@ -140,6 +168,13 @@ WiFiManagerParameter custom_domain(bufferDomain);
 WiFiManagerParameter custom_sleepTime("sleepTime", "Sleep Time: (max 200 minutes)", String(sleepTime).c_str(), 6);  //(id, label, defaultValue, length)
 WiFiManagerParameter custom_sensorType(bufferSensor);
 
+// Omezení doby spánku | Limit sleep time to 1-200 minutes
+int clampSleepTime(long t) {
+  if (t < SLEEP_TIME_MIN) return SLEEP_TIME_MIN;
+  if (t > SLEEP_TIME_MAX) return SLEEP_TIME_MAX;
+  return (int)t;
+}
+
 void eeprom_read() {
   // Start the EEPROM
   if (!EEPROM.begin(512)) {
@@ -157,10 +192,13 @@ void eeprom_read() {
 
   sleepTime = EEPROM.readInt(EEPROMaddress);
   EEPROMaddress += sizeof(int);
+  if (sleepTime < SLEEP_TIME_MIN || sleepTime > SLEEP_TIME_MAX) {   // empty EEPROM (0xFFFFFFFF) or old invalid value
+    sleepTime = SLEEP_TIME_DEFAULT;
+  }
 
   sensorType = EEPROM.readInt(EEPROMaddress);
 
-  Serial.println("EEPROM readed. Subdomain: " + String(serverAddress) + "; Domain " + String(domain) + "; Wake up every " + String(sleepTime) + " minutes" + "; Sensor type: " + String(sensorType) + ".");
+  Serial.println("EEPROM read. Subdomain: " + String(serverAddress) + "; Domain " + String(domain) + "; Wake up every " + String(sleepTime) + " minutes" + "; Sensor type: " + String(sensorType) + ".");
   EEPROM.end();
 }
 
@@ -173,8 +211,10 @@ void eeprom_saveconfig() {
     return; // Return early if EEPROM initialization fails
   }
 
+  configSaved = true;
   EEPROMaddress = 0;
   strncpy(serverAddress, custom_serverAddress.getValue(), sizeof(serverAddress) - 1);
+  serverAddress[sizeof(serverAddress) - 1] = '\0';
   char* endptr;
 
   if (wm.server->hasArg("domainType")) {
@@ -184,10 +224,15 @@ void eeprom_saveconfig() {
     domain = 0; // Default value
   }
 
-  sleepTime = strtol(custom_sleepTime.getValue(), &endptr, 10);
-  if (*endptr != '\0') {
+  long sleepInput = strtol(custom_sleepTime.getValue(), &endptr, 10);
+  if (endptr == custom_sleepTime.getValue() || *endptr != '\0') {
     Serial.println("Invalid input for sleepTime");
-    sleepTime = 15; // Default value
+    sleepTime = SLEEP_TIME_DEFAULT; // Default value
+  } else {
+    sleepTime = clampSleepTime(sleepInput);
+    if (sleepTime != sleepInput) {
+      Serial.println("sleepTime limited to " + String(sleepTime) + " minutes (allowed " + String(SLEEP_TIME_MIN) + "-" + String(SLEEP_TIME_MAX) + ")");
+    }
   }
 
   if (wm.server->hasArg("sensorType")) {
@@ -232,11 +277,18 @@ bool okHumidity(float h) {
 }
 
 bool okPressure(float p) {
-  return isfinite(p) && p > 850 && p < 1100;
+  return isfinite(p) && p > 600 && p < 1100;   // absolutní tlak (i ve vyšší nadmořské výšce) | absolute pressure (also at altitude)
 }
 
 bool okCO2(uint16_t c) {
   return c >= 250 && c <= 5000; // CO₂ v ppm
+}
+
+// Vypnout periferie | Turn off peripherals
+void powerDownPeripherals() {
+  WiFi.disconnect(true, true);
+  delay(50);
+  digitalWrite(PWR_PIN, LOW);   // vypnout napájení pro senzory | turn off the uSUP power for sensors
 }
 
 // Restart ESP
@@ -245,183 +297,211 @@ void restartNow(const char* reason) {
   Serial.println(reason ? reason : "unknown");
   Serial.flush();
 
-  // vypnout periferie, ať je to čisté
-  WiFi.disconnect(true, true);
-  delay(50);
-  digitalWrite(PWR_PIN, LOW);   // vypnout napájení pro senzory
-
+  powerDownPeripherals();
   esp_restart();
 }
 
+// ESP Deep Sleep na zadaný počet minut | ESP Deep Sleep for given minutes
+void GoToSleepMinutes(int minutes, const char* reason) {
+  minutes = clampSleepTime(minutes);
+  Serial.print("Going to sleep for " + String(minutes) + " minutes due to: ");
+  Serial.println(reason ? reason : "unknown");
+  Serial.flush();
+  delay(100);
+
+  powerDownPeripherals();
+
+  esp_sleep_enable_timer_wakeup((uint64_t)minutes * 60ULL * 1000000ULL);
+  esp_deep_sleep_start();
+}
+
+// ESP Deep Sleep na nastavenou dobu | ESP Deep Sleep for configured time
+void GoToSleep(const char* reason) {
+  GoToSleepMinutes(sleepTime, reason);
+}
+
+// Probuzení z deep sleep časovačem? | Woken up from deep sleep by timer?
+bool wokeFromDeepSleep() {
+  return esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER;
+}
+
+// Spustit konfigurační portál; po uložení restart, po timeoutu spánek
+// Start configuration portal; restart after save, sleep after timeout
 void ConfigPortalOnDemand() {
   Serial.println("Starting configuration portal");
-  custom_serverAddress.setValue(serverAddress,40);
-  custom_sleepTime.setValue(String(sleepTime).c_str(),6);
-  wm.startConfigPortal("LaskaKit Meteo Config");            // If settings was not correct, start configuration portal
-  restartNow("Configuration portal is closed");                                           // Restart the device after configuration portal is closed    
+  custom_serverAddress.setValue(serverAddress, 40);
+  custom_sleepTime.setValue(String(sleepTime).c_str(), 6);
+  wm.setConfigPortalTimeout(CONFIG_PORTAL_TIMEOUT);
+  configSaved = false;
+  wm.startConfigPortal("LaskaKit Meteo Config");
+  if (configSaved) {
+    restartNow("Configuration saved");
+  }
+  GoToSleep("Configuration portal closed without saving");
+}
+
+// Chyba konfigurace: portál jen po zapnutí/resetu (uživatel je u stanice), jinak spánek
+// Configuration error: portal only after power-on/reset (user is present), otherwise sleep
+void ConfigErrorOrSleep(const char* reason) {
+  Serial.println(reason);
+  if (!wokeFromDeepSleep()) {
+    ConfigPortalOnDemand();      // never returns
+  }
+  GoToSleep(reason);
+}
+
+// Chyba čidla nebo nevalidní data -> deep sleep (několik rychlých pokusů, pak normální interval)
+// Sensor error or invalid data -> deep sleep (a few quick retries, then normal interval)
+void SensorErrorSleep(const char* reason, bool sensorNotFound) {
+  Serial.println(reason);
+  if (sensorNotFound && !wokeFromDeepSleep()) {
+    // Po zapnutí/resetu je nejspíš zvolen špatný typ čidla | After power-on/reset the sensor type is probably wrong
+    ConfigPortalOnDemand();      // never returns
+  }
+  if (sensorErrorCount < SENSOR_RETRY_COUNT) {
+    sensorErrorCount++;
+    Serial.println("Sensor error, quick retry " + String(sensorErrorCount) + "/" + String(SENSOR_RETRY_COUNT));
+    GoToSleepMinutes(SENSOR_RETRY_SLEEP, reason);
+  }
+  GoToSleep(reason);
 }
 
 
 void postData() {
-  if(WiFi.status()== WL_CONNECTED) {
-    HTTPClient http;
-
-    String serverPath = "http://"; 
-
-    switch (domain) {
-      case 0:               // tmep.cz
-        Serial.println("Generating serverPath case: 0 - tmep.cz");
-        serverPath += String(serverAddress) + ".tmep.cz/?temp=" + temperature;
-        break;
-      case 1:               // tmep.eu
-        Serial.println("Generating serverPath case: 1 - tmep.eu");
-        serverPath += String(serverAddress) + ".tmep.eu/?temp=" + temperature;
-        break;
-      default:              // If setted wrong
-        Serial.print("Error, domain value is " + String(domain) + ", should be from 0 to 1! ");
-        ConfigPortalOnDemand();
-        break;
-    }
-
-    switch (sensorType) {
-      case 0:               // SHT4x
-        Serial.println("Generating serverPath case: 0 - SHT4x");
-        serverPath += "&humV=" + String(humidity) + "&voltage=" + String(bat_voltage) + "&rssi=" + String(rssi);
-        break;
-      case 1:               // BME280
-        Serial.println("Generating serverPath case: 1 - BME280");
-        serverPath += "&humV=" + String(humidity) + "&pressV=" + String(pressure) + "&voltage=" + String(bat_voltage) + "&rssi=" + String(rssi);
-        break;
-      case 2:               // SCD4x
-        Serial.println("Generating serverPath case: 2 - SCD4x");
-        serverPath += "&humV=" + String(humidity) + "&CO2=" + String(co2) + "&voltage=" + String(bat_voltage) + "&rssi=" + String(rssi);
-        break;
-      case 3:               // DS18B20
-        Serial.println("Generating serverPath case: 3 - DS18B20");
-        serverPath += "&voltage=" + String(bat_voltage) + "&rssi=" + String(rssi);
-        break;
-      case 4:               // DS18B20
-        Serial.println("Generating serverPath case: 4 - SHT4x+BMP280");
-        serverPath += "&humV=" + String(humidity) + "&pressV=" + String(pressure) + "&voltage=" + String(bat_voltage) + "&rssi=" + String(rssi);
-        break;
-      default:              // If setted wrong
-        Serial.print("Error, sensor value is " + String(sensorType) + ", should be from 0 to 4! ");
-        ConfigPortalOnDemand();
-        break;
-    }
-
-    Serial.println("Generating serverPath: adding message");
-        serverPath += "&msg=" "Board:%20" + String(board) + ";%20SW%20ver:%20" + String(version);
-
-    Serial.println(serverPath);
-
-    // zacatek http spojeni
-    http.begin(serverPath.c_str());
-      
-    // http get request
-    int httpResponseCode = http.GET();
-      
-    if (httpResponseCode == 200) {
-      Serial.print("HTTP response : ");
-      Serial.println(httpResponseCode);
-      Serial.println("Data posted successfully");
-    } else if (httpResponseCode == 404) {
-      Serial.print("HTTP response: ");
-      Serial.println(httpResponseCode);
-      Serial.println("Error: There is no sensor on this domain, wrong domain?");
-      ConfigPortalOnDemand();
-    } else {
-      Serial.print("Error code: ");
-      Serial.println(httpResponseCode);
-    }
-    // Free resources
-    http.end();
-  } else 
+  if (WiFi.status() != WL_CONNECTED) {
     Serial.println("Wi-Fi disconnected");
+    return;
+  }
+
+  if (strlen(serverAddress) == 0) {
+    ConfigErrorOrSleep("Error: subdomain is empty");
+  }
+
+  HTTPClient http;
+  String serverPath = "http://";
+
+  switch (domain) {
+    case 0:               // tmep.cz
+      Serial.println("Generating serverPath case: 0 - tmep.cz");
+      serverPath += String(serverAddress) + ".tmep.cz/?temp=" + String(temperature);
+      break;
+    case 1:               // tmep.eu
+      Serial.println("Generating serverPath case: 1 - tmep.eu");
+      serverPath += String(serverAddress) + ".tmep.eu/?temp=" + String(temperature);
+      break;
+    default:              // If setted wrong
+      ConfigErrorOrSleep(("Error, domain value is " + String(domain) + ", should be from 0 to 1!").c_str());
+      break;
+  }
+
+  switch (sensorType) {
+    case 0:               // SHT4x
+      Serial.println("Generating serverPath case: 0 - SHT4x");
+      serverPath += "&humV=" + String(humidity) + "&voltage=" + String(bat_voltage) + "&rssi=" + String(rssi);
+      break;
+    case 1:               // BME280
+      Serial.println("Generating serverPath case: 1 - BME280");
+      serverPath += "&humV=" + String(humidity) + "&pressV=" + String(pressure) + "&voltage=" + String(bat_voltage) + "&rssi=" + String(rssi);
+      break;
+    case 2:               // SCD4x
+      Serial.println("Generating serverPath case: 2 - SCD4x");
+      serverPath += "&humV=" + String(humidity) + "&CO2=" + String(co2) + "&voltage=" + String(bat_voltage) + "&rssi=" + String(rssi);
+      break;
+    case 3:               // DS18B20
+      Serial.println("Generating serverPath case: 3 - DS18B20");
+      serverPath += "&voltage=" + String(bat_voltage) + "&rssi=" + String(rssi);
+      break;
+    case 4:               // SHT4x+BMP280
+      Serial.println("Generating serverPath case: 4 - SHT4x+BMP280");
+      serverPath += "&humV=" + String(humidity) + "&pressV=" + String(pressure) + "&voltage=" + String(bat_voltage) + "&rssi=" + String(rssi);
+      break;
+    default:              // If setted wrong
+      ConfigErrorOrSleep(("Error, sensor value is " + String(sensorType) + ", should be from 0 to 4!").c_str());
+      break;
+  }
+
+  Serial.println("Generating serverPath: adding message");
+  serverPath += "&msg=Board:%20" + String(board) + ";%20SW%20ver:%20" + String(FW_VERSION);
+
+  Serial.println(serverPath);
+
+  // zacatek http spojeni
+  http.begin(serverPath.c_str());
+
+  // http get request
+  int httpResponseCode = http.GET();
+
+  if (httpResponseCode == 200) {
+    Serial.print("HTTP response : ");
+    Serial.println(httpResponseCode);
+    Serial.println("Data posted successfully");
+  } else if (httpResponseCode == 404) {
+    Serial.print("HTTP response: ");
+    Serial.println(httpResponseCode);
+    http.end();
+    ConfigErrorOrSleep("Error: There is no sensor on this domain, wrong domain?");
+  } else {
+    Serial.print("Error code: ");
+    Serial.println(httpResponseCode);
+  }
+  // Free resources
+  http.end();
 }
 
-// ESP Deep Sleep 
-void GoToSleep(const char* reason) {
-  Serial.print("Going to sleep for " + String(sleepTime) + " minutes due to: ");
-  Serial.println(reason ? reason : "unknown");
-  Serial.flush();
-  delay(100);
-    // vypnout periferie, ať je to čisté
-  WiFi.disconnect(true, true);
-  delay(100);
-  digitalWrite(PWR_PIN, LOW);  // Turn off the uSUP power | Vypnout napájení pro senzory
-
-  esp_sleep_enable_timer_wakeup(sleepTime * 60 * 1000000);
-  esp_deep_sleep_start();
-}
-void WiFiConnection_new() {
-  WiFi.persistent(false);            // [FIX] nepiš do NVS při pokusech
-  WiFi.mode(WIFI_STA);               // STA mód
-  delay(120);                        // [FIX] nech driver naběhnout
-
-  //wm.resetSettings();              // testovací mazání – ponech zakomentované
+// Nastavení WiFiManageru a custom parametrů (volat jednou, po eeprom_read)
+// WiFiManager and custom parameters setup (call once, after eeprom_read)
+void setupWiFiManager() {
+  //wm.resetSettings();              // testovací mazání – ponech zakomentované | wipe stored credentials for testing
 
   // Set save config callback
   wm.setSaveConfigCallback(eeprom_saveconfig);
 
-  // Předvyplnění parametrů
+  // Předvyplnění parametrů | Prefill parameters
   custom_serverAddress.setValue(serverAddress, 40);
   custom_sleepTime.setValue(String(sleepTime).c_str(), 6);
 
-  // Custom parametry
+  // Custom parametry | Custom parameters
   wm.addParameter(&custom_serverAddress);
   wm.addParameter(&custom_domain);
   wm.addParameter(&custom_sleepTime);
   wm.addParameter(&custom_sensorType);
 
-  // WiFiManager nastavení
+  // WiFiManager nastavení | WiFiManager settings
   wm.setDarkMode(true);
-  wm.setConfigPortalTimeout(5 * 60); // 5 min portál
-  wm.setBreakAfterConfig(true);      // po uložení/timeoutu se vrať
-  wm.setWiFiAutoReconnect(true);     // [FIX] automatický reconnect
-  wm.setCleanConnect(true);          // [FIX] čisté připojení bez zbytků stavů
-
-  if (!wm.autoConnect("LaskaKit Meteo Config")) {
-    Serial.println("Failed to connect");
-  } else {
-    Serial.println("Wi-Fi connected successfully");
-    rssi = WiFi.RSSI();
-  }
+  wm.setConfigPortalTimeout(CONFIG_PORTAL_TIMEOUT);
+  wm.setBreakAfterConfig(true);      // po uložení/timeoutu se vrať | exit after config, even if connection is unsuccessful
+  wm.setWiFiAutoReconnect(true);     // automatický reconnect
+  wm.setCleanConnect(true);          // čisté připojení bez zbytků stavů | clean connect
 }
 
 // pripojeni k WiFi | WiFi Connection
 void WiFiConnection() {
+  WiFi.mode(WIFI_STA);               // Probudit WiFi | Wake up WiFi Modem
+  delay(120);                        // nech driver naběhnout | let the driver start
 
-  // Probudit WiFi | Wake up WiFi Modem
-  WiFi.mode( WIFI_STA);
-
-  // reset settings - wipe stored credentials for testing
-  //wm.resetSettings();
-
-  // Set save config callback
-  wm.setSaveConfigCallback(eeprom_saveconfig);
-
-  custom_serverAddress.setValue(serverAddress,40);
-  custom_sleepTime.setValue(String(sleepTime).c_str(),6);
-
-  // Set custom parameters
-  wm.addParameter(&custom_serverAddress);
-  wm.addParameter(&custom_domain);
-  wm.addParameter(&custom_sleepTime);
-  wm.addParameter(&custom_sensorType);
-
-  wm.setDarkMode(true);
-  wm.setConfigPortalTimeout(5*60);   // set portal time to  5 min, then sleep.
-  wm.setBreakAfterConfig(true);      // exit after config, even if connection is unsuccessful.
-
-  if(!wm.autoConnect("LaskaKit Meteo Config")) {
-    Serial.println("Failed to connect");
+  if (wm.getWiFiIsSaved()) {
+    // Uložené údaje: žádný portál, jen pokus o připojení a případně spánek
+    // Saved credentials: no portal, just try to connect, otherwise sleep
+    wm.setEnableConfigPortal(false);
+    wm.setConnectTimeout(WIFI_CONNECT_TIMEOUT);
+    if (!wm.autoConnect("LaskaKit Meteo Config")) {
+      GoToSleep("Wi-Fi connection failed");
+    }
   } else {
-    //if you get here you have connected to the WiFi    
-    Serial.println("Wi-Fi connected successfully");
-    rssi = WiFi.RSSI();
+    // Žádné uložené údaje: konfigurační portál | No saved credentials: configuration portal
+    Serial.println("No saved Wi-Fi credentials, starting configuration portal");
+    wm.setEnableConfigPortal(true);
+    configSaved = false;
+    if (!wm.autoConnect("LaskaKit Meteo Config")) {
+      if (configSaved) {
+        restartNow("Configuration saved, Wi-Fi connection failed");
+      }
+      GoToSleep("Wi-Fi not configured, portal timeout");
+    }
   }
 
+  Serial.println("Wi-Fi connected successfully");
+  rssi = WiFi.RSSI();
 }
 
 // Přečíst data z SHT4x | Read data from SHT4x
@@ -431,9 +511,8 @@ void readSHT4x() {
   delay(200);                                  // Wait for bus to boot in (we have inconsistent results couple times per day without this)
 
   if (!sht4x.begin()) {
-    Serial.println("Error: Can't find a SHT4x sensor. Or wrong sensor type!");
-    ConfigPortalOnDemand();
-  } 
+    SensorErrorSleep("Error: Can't find a SHT4x sensor. Or wrong sensor type!", true);
+  }
   Serial.println("SHT4x FOUND");
   sht4x.setPrecision(SHT4X_LOW_PRECISION);
   sht4x.setHeater(SHT4X_NO_HEATER);
@@ -442,8 +521,7 @@ void readSHT4x() {
   sht4x.getEvent(&hum, &temp);
 
   if (!okTemperature(temp.temperature) || !okHumidity(hum.relative_humidity)) {
-    Serial.println("SHT4x invalid -> restart");
-    restartNow("SHT4x data invalid");
+    SensorErrorSleep("SHT4x data invalid", false);
   }
 
   temperature = temp.temperature;
@@ -459,11 +537,10 @@ void readBME() {
   Wire.begin(SDA,SCL);
   delay(200);                                  // Wait for bus to boot in (we have inconsistent results couple times per day without this)
 
-  if (! bme.begin(0x77)) {                      // try default address on LaskaKit module    
-    Serial.println("Can't find a BME280 sensor on 0x77 address. Trying 0x76 ..."); 
+  if (! bme.begin(0x77)) {                      // try default address on LaskaKit module
+    Serial.println("Can't find a BME280 sensor on 0x77 address. Trying 0x76 ...");
       if (! bme.begin(0x76)) {                  // try another address BME280
-        Serial.println("Error: Can't find a BME280 sensor. Or wrong sensor type!");
-        ConfigPortalOnDemand();
+        SensorErrorSleep("Error: Can't find a BME280 sensor. Or wrong sensor type!", true);
       }
   }
   Serial.println("-- Weather Station Scenario --");
@@ -477,15 +554,18 @@ void readBME() {
   delay(10);
   bme.takeForcedMeasurement();                 // DŮLEŽITÉ
 
-  if (!okTemperature(bme.readTemperature()) || !okHumidity(bme.readHumidity()) || !okPressure(bme.readPressure() / 100.0F)) {
-    Serial.println("BME280 invalid -> restart");
-    restartNow("BME280 data invalid");
+  float t = bme.readTemperature();
+  float h = bme.readHumidity();
+  float p = bme.readPressure() / 100.0F;
+
+  if (!okTemperature(t) || !okHumidity(h) || !okPressure(p)) {
+    SensorErrorSleep("BME280 data invalid", false);
   }
 
-  temperature = bme.readTemperature();
-  humidity    = bme.readHumidity();
-  pressure    = bme.readPressure() / 100.0F;  
-  
+  temperature = t;
+  humidity    = h;
+  pressure    = p;
+
   Serial.print("Temp: "); Serial.print(temperature); Serial.println("°C");
   Serial.print("Humidity: "); Serial.print(humidity); Serial.println("% RH");
   Serial.print("Pressure: "); Serial.print(pressure); Serial.println("hPa");
@@ -498,22 +578,39 @@ void readSCD4x() {
   delay(200);                                  // Wait for bus to boot in (we have inconsistent results couple times per day without this)
   scd4x.begin(Wire);
 
+  scd4x.stopPeriodicMeasurement();             // v případě, že měření již běží | in case the measurement is already running
+  delay(500);
+
   if (scd4x.startPeriodicMeasurement()) {
-    Serial.println("Error: Can't find a SCD41 sensor. Or wrong sensor type!");
-    ConfigPortalOnDemand();
+    SensorErrorSleep("Error: Can't find a SCD41 sensor. Or wrong sensor type!", true);
   }
   Serial.println("SCD41 found");
-  delay(3000);
 
-  if (scd4x.readMeasurement(co2, temperature, humidity)) {
-    Serial.print("Error trying to execute readMeasurement(): ");
-    return;
+  // První měření je k dispozici po ~5 s | First measurement is ready after ~5 s
+  delay(5000);
+  bool dataReady = false;
+  uint32_t waitStart = millis();
+  while (millis() - waitStart < 5000) {
+    if (scd4x.getDataReadyFlag(dataReady) == 0 && dataReady) {
+      break;
+    }
+    delay(250);
   }
 
-  if (!okTemperature(temperature) || !okHumidity(humidity) || !okCO2(co2)) {
-    Serial.println("SCD4X invalid -> restart");
-    restartNow("SCD4X data invalid");
+  uint16_t c = 0;
+  float t = NAN;
+  float h = NAN;
+  if (!dataReady || scd4x.readMeasurement(c, t, h)) {
+    SensorErrorSleep("SCD4X read measurement failed", false);
   }
+
+  if (!okTemperature(t) || !okHumidity(h) || !okCO2(c)) {
+    SensorErrorSleep("SCD4X data invalid", false);
+  }
+
+  co2         = c;
+  temperature = t;
+  humidity    = h;
 
   Serial.print("Temp: "); Serial.print(temperature); Serial.println("°C");
   Serial.print("Humidity: "); Serial.print(humidity); Serial.println("% RH");
@@ -523,28 +620,28 @@ void readSCD4x() {
 // Přečíst data z DS18B20 | Read data from DS18B20
 void readDS18B20() {
 
+  DS18B20.begin();
+
   // Check if any device is present on the OneWire bus
-  if (!oneWire.search(sensorAddress)) {
-    oneWire.reset_search();
-    Serial.println("Error: Can't find a DS18B20 sensor. Or wrong sensor type!");
-    ConfigPortalOnDemand();
+  if (DS18B20.getDeviceCount() == 0 || !DS18B20.getAddress(sensorAddress, 0)) {
+    SensorErrorSleep("Error: Can't find a DS18B20 sensor. Or wrong sensor type!", true);
   }
   Serial.println("DS18B20 found");
 
   // Request temperature readings
   DS18B20.requestTemperatures();
 
-  if (!okTemperature(DS18B20.getTempC(sensorAddress))) {
-    Serial.println("SHT4x invalid -> restart");
-    restartNow("SHT4x data invalid");
-  }
   // Fetch temperature in Celsius
-  temperature = DS18B20.getTempC(sensorAddress);
-  
+  float t = DS18B20.getTempC(sensorAddress);
+  if (!okTemperature(t)) {
+    SensorErrorSleep("DS18B20 data invalid", false);
+  }
+  temperature = t;
+
   Serial.print("Temp: "); Serial.print(temperature); Serial.println("°C");
 }
 
-// Přečíst data z SHT4x | Read data from SHT4x
+// Přečíst data z SHT4x + BMP280 | Read data from SHT4x + BMP280
 void readSHT4xPlusBMP280() {
 
   Wire.begin(SDA,SCL);
@@ -552,9 +649,8 @@ void readSHT4xPlusBMP280() {
 
   // SHT4x
   if (!sht4x.begin()) {
-    Serial.println("Error: Can't find a SHT4x sensor. Or wrong sensor type!");
-    ConfigPortalOnDemand();
-  } 
+    SensorErrorSleep("Error: Can't find a SHT4x sensor. Or wrong sensor type!", true);
+  }
   Serial.println("SHT4x FOUND");
   sht4x.setPrecision(SHT4X_LOW_PRECISION);
   sht4x.setHeater(SHT4X_NO_HEATER);
@@ -563,19 +659,17 @@ void readSHT4xPlusBMP280() {
   sht4x.getEvent(&hum, &temp);
 
   if (!okTemperature(temp.temperature) || !okHumidity(hum.relative_humidity)) {
-    Serial.println("SHT4x invalid -> restart");
-    restartNow("SHT4x data invalid");
+    SensorErrorSleep("SHT4x data invalid", false);
   }
-
 
   temperature = temp.temperature;
   humidity = hum.relative_humidity;
+
   // BMP280
-  if (! bmp.begin(0x77)) {                      // try default address on LaskaKit module    
-    Serial.println("Can't find a BMP280 sensor on 0x77 address. Trying 0x76 ..."); 
+  if (! bmp.begin(0x77)) {                      // try default address on LaskaKit module
+    Serial.println("Can't find a BMP280 sensor on 0x77 address. Trying 0x76 ...");
       if (! bmp.begin(0x76)) {                  // try another address BMP280
-        Serial.println("Error: Can't find a BMP280 sensor. Or wrong sensor type!");
-        ConfigPortalOnDemand();
+        SensorErrorSleep("Error: Can't find a BMP280 sensor. Or wrong sensor type!", true);
       }
   }
   Serial.println("BMP280 FOUND");
@@ -587,12 +681,11 @@ void readSHT4xPlusBMP280() {
   delay(10);
   bmp.takeForcedMeasurement();                 // DŮLEŽITÉ
 
-  if (!okPressure(bmp.readPressure() / 100.0F)) {
-    Serial.println("BMP280 invalid -> restart");
-    restartNow("BMP280 data invalid");
+  float p = bmp.readPressure() / 100.0F;
+  if (!okPressure(p)) {
+    SensorErrorSleep("BMP280 data invalid", false);
   }
-
-  pressure = bmp.readPressure() / 100.0F;  
+  pressure = p;
 
   Serial.print("Temp: "); Serial.print(temperature); Serial.println("°C");
   Serial.print("Humidity: "); Serial.print(humidity); Serial.println("% RH");
@@ -618,20 +711,22 @@ void readSensors(){
       Serial.println("Switch case: 3 - DS18B20");
       readDS18B20();
       break;
-    case 4:               // DS18B20
+    case 4:               // SHT4x+BMP280
       Serial.println("Switch case: 4 - SHT4x+BMP280");
       readSHT4xPlusBMP280();
       break;
     default:              // If setted wrong
-      Serial.print("Error, sensor value is " + String(sensorType) + ", should be from 0 to 4! ");
-      ConfigPortalOnDemand();
+      ConfigErrorOrSleep(("Error, sensor value is " + String(sensorType) + ", should be from 0 to 4!").c_str());
       break;
   }
+
+  // Čtení proběhlo v pořádku | Reading was successful
+  sensorErrorCount = 0;
 }
 
 // Měření napětí baterie | Battery voltage measurement
 void readBat() {
-  bat_voltage = analogReadMilliVolts(ADC_PIN) * deviderRatio / 1000;
+  bat_voltage = analogReadMilliVolts(ADC_PIN) * dividerRatio / 1000;
   Serial.println("Battery voltage: " + String(bat_voltage) + "V");
 }
 
@@ -665,31 +760,33 @@ void setup() {
   // for board version > 3.5 need to turn uSUP ON
   pinMode(PWR_PIN, OUTPUT);       // Set EN pin for uSUP stabilisator as output
   digitalWrite(PWR_PIN, HIGH);    // Turn on the uSUP power
-  delay(200);                   // Wait for uSUP to power up 
+  delay(200);                   // Wait for uSUP to power up
 
   Serial.begin(115200);
-  while(!Serial) {} // Wait for serrial ready
+  while(!Serial) {} // Wait for serial ready
 
   esp_reset_reason_t reset_reason = esp_reset_reason();
   print_reset_reason(reset_reason);
 
-  #ifdef OnDemandPin
-    pinMode(OnDemandPin, INPUT);
-      // If the OnDemandPin is LOW, start the configuration portal on demand
-      if (digitalRead(OnDemandPin) == LOW) {
-        ConfigPortalOnDemand();
-      }
-  #endif
-
   Serial.println("-------------------");
   Serial.println("LaskaKit Meteo Mini Weather Station");
-  Serial.println("TMEP.CZ or EU With EPPROM Settings");
+  Serial.println("TMEP.CZ or EU With EEPROM Settings");
   Serial.println("supporting SHT4x or BME280 or SCD41 or DS18B20 or SHT4x+BMP280");
   Serial.println("board: " + String(board));
-  Serial.println("version: " + String(version));
+  Serial.println("version: " + String(FW_VERSION));
   Serial.println("-------------------");
 
   eeprom_read();
+  setupWiFiManager();             // parametry a callback musí být nastaveny před portálem | params and callback must be set before portal
+
+  #ifdef OnDemandPin
+    pinMode(OnDemandPin, INPUT_PULLUP);
+    // If the OnDemandPin is LOW, start the configuration portal on demand
+    if (digitalRead(OnDemandPin) == LOW) {
+      ConfigPortalOnDemand();
+    }
+  #endif
+
   // Pripojeni k WiFi | Connect to WiFi
   WiFiConnection();
   readSensors();
@@ -697,7 +794,6 @@ void setup() {
 
   postData();
 
-  WiFi.disconnect(true);
   GoToSleep("end data posting");
 }
 

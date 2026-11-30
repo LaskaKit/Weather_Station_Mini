@@ -1,0 +1,11 @@
+{
+  "name": "LaskaKit Meteo Mini Meteostanice v3",
+  "version": "3.1",
+  "home_assistant_domain": "meteo_mini",
+  "builds": [
+    {
+      "chipFamily": "ESP32-C3",
+      "parts": [{ "path": "firmware_merged_c3_v3-1_MeteoM_v4.bin", "offset": 0 }]
+    }
+  ]
+}
