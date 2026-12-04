@@ -45,7 +45,9 @@
  *        * Pressure validity range 600-1100 hPa (absolute pressure at altitude),
  *        * SCD41: wait for data ready (min. 5 s), no posting of zeros on read error,
  *        * DS18B20.begin() added, minor cleanups,
- *        * Firmware version sent as string ("3.1" instead of "3.00").
+ *        * Firmware version sent as string ("3.1" instead of "3.00"),
+ *        * Saved Wi-Fi credentials are no longer erased before deep sleep,
+ *        * Correct reset reason names (esp_reset_reason_t).
  *    v3.0 -
  *        * Support for Meteo Mini v4.x (PWR_PIN IO4, on-demand config button IO5),
  *        * Battery percentage sensors, deep sleep when sensor values are invalid.
@@ -286,7 +288,7 @@ bool okCO2(uint16_t c) {
 
 // Vypnout periferie | Turn off peripherals
 void powerDownPeripherals() {
-  WiFi.disconnect(true, true);
+  WiFi.disconnect(true, false);  // wifioff=true, eraseap=false: NEmazat uložené Wi-Fi údaje | do NOT erase saved Wi-Fi credentials
   delay(50);
   digitalWrite(PWR_PIN, LOW);   // vypnout napájení pro senzory | turn off the uSUP power for sensors
 }
@@ -730,25 +732,20 @@ void readBat() {
   Serial.println("Battery voltage: " + String(bat_voltage) + "V");
 }
 
-void print_reset_reason(int reason){
-  Serial.printf("Reset reason: %d = ", reason);
+void print_reset_reason(esp_reset_reason_t reason){
+  Serial.printf("Reset reason: %d = ", (int)reason);
   switch (reason){
-    case 1 : Serial.println ("POWERON_RESET");break;          /**<1,  Vbat power on reset*/
-    case 3 : Serial.println ("SW_RESET");break;               /**<3,  Software reset digital core*/
-    case 4 : Serial.println ("OWDT_RESET");break;             /**<4,  Legacy watch dog reset digital core*/
-    case 5 : Serial.println ("DEEPSLEEP_RESET");break;        /**<5,  Deep Sleep reset digital core*/
-    case 6 : Serial.println ("SDIO_RESET");break;             /**<6,  Reset by SLC module, reset digital core*/
-    case 7 : Serial.println ("TG0WDT_SYS_RESET");break;       /**<7,  Timer Group0 Watch dog reset digital core*/
-    case 8 : Serial.println ("TG1WDT_SYS_RESET");break;       /**<8,  Timer Group1 Watch dog reset digital core*/
-    case 9 : Serial.println ("RTCWDT_SYS_RESET");break;       /**<9,  RTC Watch dog Reset digital core*/
-    case 10 : Serial.println ("INTRUSION_RESET");break;       /**<10, Instrusion tested to reset CPU*/
-    case 11 : Serial.println ("TGWDT_CPU_RESET");break;       /**<11, Time Group reset CPU*/
-    case 12 : Serial.println ("SW_CPU_RESET");break;          /**<12, Software reset CPU*/
-    case 13 : Serial.println ("RTCWDT_CPU_RESET");break;      /**<13, RTC Watch dog Reset CPU*/
-    case 14 : Serial.println ("EXT_CPU_RESET");break;         /**<14, for APP CPU, reseted by PRO CPU*/
-    case 15 : Serial.println ("RTCWDT_BROWN_OUT_RESET");break;/**<15, Reset when the vdd voltage is not stable*/
-    case 16 : Serial.println ("RTCWDT_RTC_RESET");break;      /**<16, RTC Watch dog reset digital core and rtc module*/
-    default : Serial.println ("NO_MEAN");
+    case ESP_RST_POWERON   : Serial.println("POWERON");break;     // Power-on
+    case ESP_RST_EXT       : Serial.println("EXT");break;         // External pin
+    case ESP_RST_SW        : Serial.println("SW");break;          // Software reset (esp_restart)
+    case ESP_RST_PANIC     : Serial.println("PANIC");break;       // Exception / panic
+    case ESP_RST_INT_WDT   : Serial.println("INT_WDT");break;     // Interrupt watchdog
+    case ESP_RST_TASK_WDT  : Serial.println("TASK_WDT");break;    // Task watchdog
+    case ESP_RST_WDT       : Serial.println("WDT");break;         // Other watchdog
+    case ESP_RST_DEEPSLEEP : Serial.println("DEEPSLEEP");break;   // Wake up from deep sleep
+    case ESP_RST_BROWNOUT  : Serial.println("BROWNOUT");break;    // Brownout
+    case ESP_RST_SDIO      : Serial.println("SDIO");break;        // SDIO reset
+    default                : Serial.println("UNKNOWN");
   }
 }
 
